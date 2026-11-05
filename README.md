@@ -26,7 +26,8 @@ We have also added a ***new Lineax-based API***, which is now the recommended me
 
 Requirements:
 * An NVIDIA GPU of **Turing generation (compute capability 7.5) or newer**
-* **CUDA 13**
+* **CUDA 13** and **cuDSS 1.x** (both come from the pip wheels; cuDSS 0.8 ships
+  `libcudss.so.0`, which a wheel built against 1.x cannot load)
 * **Python 3.12 or newer**
 * Linux x86-64 only
 

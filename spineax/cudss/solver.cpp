@@ -18,11 +18,19 @@ namespace ffi = xla::ffi;
 namespace nb = nanobind;
 
 // Helper function for data types ==============================================
-template <ffi::DataType T> cudssDataType_t get_cudss_data_type();
-template<> cudssDataType_t get_cudss_data_type<ffi::F32>() { return CUDSS_R_32F; }
-template<> cudssDataType_t get_cudss_data_type<ffi::F64>() { return CUDSS_R_64F; }
-template<> cudssDataType_t get_cudss_data_type<ffi::C64>() { return CUDSS_C_32F; }
-template<> cudssDataType_t get_cudss_data_type<ffi::C128>() { return CUDSS_C_64F; }
+// cuDSS 1.0 went back to cudaDataType_t for value / index types; 0.8 had its
+// own cudssDataType_t enum, which 1.0 keeps only as a deprecated alias. Name
+// the one in use so the same source compiles against either header.
+#if CUDSS_VERSION >= 10000
+using cudss_dtype_t = cudaDataType_t;
+#else
+using cudss_dtype_t = cudssDataType_t;
+#endif
+template <ffi::DataType T> cudss_dtype_t get_cudss_data_type();
+template<> cudss_dtype_t get_cudss_data_type<ffi::F32>() { return CUDSS_R_32F; }
+template<> cudss_dtype_t get_cudss_data_type<ffi::F64>() { return CUDSS_R_64F; }
+template<> cudss_dtype_t get_cudss_data_type<ffi::C64>() { return CUDSS_C_32F; }
+template<> cudss_dtype_t get_cudss_data_type<ffi::C128>() { return CUDSS_C_64F; }
 
 template <ffi::DataType T>
 struct get_native_data_type;
@@ -78,7 +86,7 @@ struct BatchFactorEntry {
     uint32_t fp[2] = {0, 0};       // structure fingerprint from analysis
     int64_t block_n = 0, block_nnz = 0, batch = 0;  // system N = batch*block_n
     size_t elem_size = 0;
-    cudssDataType_t dtype = CUDSS_R_64F;
+    cudss_dtype_t dtype = CUDSS_R_64F;
     cudssMatrixType_t mtype = CUDSS_MTYPE_SYMMETRIC;
     cudssMatrixViewType_t mview = CUDSS_MVIEW_UPPER;
     int64_t device_id = 0;
@@ -365,6 +373,27 @@ static ffi::Error create_entry(
         CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_REORDERING_ALG,
                                          &alg, sizeof(alg)), "cudssConfigSet reordering");
     }
+    // cuDSS 1.0 turned matching on by default (CUDSS_MATCHING_ALG_AUTO) for
+    // general / symmetric / Hermitian matrices; 0.8 left it off. Keep it off so
+    // a factorization behaves the same on both.
+    {
+        auto matching = CUDSS_MATCHING_ALG_NONE;
+        CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_MATCHING_ALG,
+                                         &matching, sizeof(matching)), "cudssConfigSet matching");
+    }
+#if CUDSS_VERSION >= 10000
+    // cuDSS 1.0's CUDSS_PIVOT_AUTO picks Bunch-Kaufman (2x2 pivots) for symmetric
+    // / Hermitian indefinite matrices; 0.8 pivoted 1x1 on the diagonal. inertia()
+    // counts the signs of a 1x1 D, so keep the 0.8 choice where cuDSS allows it
+    // (AMD and nested-dissection reorderings, which include its default).
+    if ((e->mtype == CUDSS_MTYPE_SYMMETRIC || e->mtype == CUDSS_MTYPE_HERMITIAN) &&
+        (reordering_id == 0 || reordering_id == CUDSS_REORDERING_ALG_AMD ||
+         reordering_id == CUDSS_REORDERING_ALG_NESTED_DISSECTION)) {
+        auto pivot = CUDSS_PIVOT_DIAGONAL;
+        CUDSS_TOKEN_CHECK(cudssConfigSet(e->config, CUDSS_CONFIG_PIVOT_TYPE,
+                                         &pivot, sizeof(pivot)), "cudssConfigSet pivot");
+    }
+#endif
     if (memory_id != 0 && memory_id != 1) {
         return ffi::Error::Internal(
             "spineax pbatch token: invalid memory_id (0 device, 1 hybrid host+device)");
