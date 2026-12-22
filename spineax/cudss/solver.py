@@ -103,6 +103,14 @@ class FactorToken(eqx.Module):
     device_id: int = eqx.field(static=True)
     reordering_id: int = eqx.field(static=True)  # cudssReorderingAlg_t 0-5
     memory_id: int = eqx.field(static=True)      # 0 device, 1 hybrid host+device
+    mg_mask: int = eqx.field(static=True, default=0)  # MG devices bitmask, 0 = one GPU
+
+    @property
+    def devices(self) -> tuple[int, ...] | None:
+        """The GPUs this factorization spans in cuDSS MG mode, ``device_id``
+        first; None for an ordinary single-GPU token (``analyze``'s
+        ``devices`` argument, normalized)."""
+        return _mg_devices(self.mg_mask, self.device_id)
 
 
 def _structure_fingerprint(offsets_bd, columns_bd):
@@ -276,7 +284,8 @@ def _ffi_call4(name, out_specs, *operands, has_side_effect=True, **attrs):
 # rides every phase call (not just analyze) so a non-resident id (renamed
 # away by a later numeric phase, or LRU-evicted) can be rebuilt in the
 # handler from the call's own operands (self-healing; see solver.cpp).
-_CFG_KEYS = ("device_id", "mtype_id", "mview_id", "reordering_id", "memory_id")
+_CFG_KEYS = ("device_id", "mtype_id", "mview_id", "reordering_id", "memory_id",
+             "mg_mask")
 
 
 def _cfg_of(token):
@@ -413,6 +422,37 @@ _MVIEW_IDS = {"full": 0, "upper": 1, "lower": 2}
 _REORDERING_IDS = {"default": 0, "btf_colamd": 1, "colamd": 2, "amd": 3,
                    "nested_dissection": 4, "none": 5}
 _MEMORY_IDS = {"device": 0, "hybrid": 1}
+_MG_MAX_DEVICES = 16  # cuDSS limit on CUDSS_CONFIG_DEVICE_COUNT
+
+
+def _mg_mask(devices, device_id) -> int:
+    """``devices`` -> the i64 bitmask the FFI handlers decode (0 = no MG).
+
+    ``device_id`` (where the operands and the XLA stream live) must be one of
+    the devices; cuDSS is handed it first, the rest in ascending order.
+    None is the ordinary single-GPU handle; any tuple, even one device,
+    selects MG mode.
+    """
+    if devices is None:
+        return 0
+    devs = [int(d) for d in devices]
+    if len(set(devs)) != len(devs) or any(d < 0 or d > 62 for d in devs):
+        raise ValueError(f"spineax tokens: devices must be distinct GPU "
+                         f"ordinals in 0..62, got {tuple(devices)}")
+    if device_id not in devs:
+        raise ValueError(f"spineax tokens: device_id {device_id} must be one "
+                         f"of devices {tuple(devs)} (the operands live there)")
+    if len(devs) > _MG_MAX_DEVICES:
+        raise ValueError(f"spineax tokens: cuDSS MG mode takes at most "
+                         f"{_MG_MAX_DEVICES} devices, got {len(devs)}")
+    return sum(1 << d for d in devs)
+
+
+def _mg_devices(mask, device_id) -> tuple[int, ...] | None:
+    if not mask:
+        return None
+    return (device_id,) + tuple(d for d in range(63)
+                                if (mask >> d) & 1 and d != device_id)
 
 
 def _knob_id(table, value, what):
@@ -431,21 +471,34 @@ def analyze(csr_values, csr_offsets, csr_columns, *,
             mview_id: str | int = "upper",
             device_id=0,
             reordering: str | int = "default",
-            memory: str | int = "device") -> FactorToken:
+            memory: str | int = "device",
+            devices=None) -> FactorToken:
     """``mtype_id``: "general", "symmetric", "hermitian", "spd" or "hpd".
     ``mview_id``: "full", "upper" or "lower".
     ``reordering``: "default", "btf_colamd", "colamd", "amd",
     "nested_dissection" or "none" (natural order).
     ``memory``: "device" (default) or "hybrid" host+device factors.
     Every knob also accepts the raw cuDSS enum int.
+    ``devices``: GPU ordinals for cuDSS multi-GPU (MG) mode, e.g. ``(0, 1)``:
+    one process factorizes and solves across them. The CSR arrays and
+    right-hand sides stay on ``device_id`` (which must be listed); cuDSS
+    distributes the work. MG phases are synchronous, and the "btf_colamd" /
+    "colamd" reorderings are unavailable. None (default) is the ordinary
+    single-GPU path; a one-device tuple runs MG mode on that one GPU.
 
     Column indices may be unsorted but must be unique within each row.
     """
+    reordering_id = _knob_id(_REORDERING_IDS, reordering, "reordering")
+    mg_mask = _mg_mask(devices, int(device_id))
+    if mg_mask and reordering_id in (1, 2):
+        raise ValueError("spineax tokens: cuDSS MG mode (devices=...) does "
+                         "not support the btf_colamd / colamd reorderings")
     cfg = (int(device_id),
            _knob_id(_MTYPE_IDS, mtype_id, "mtype"),
            _knob_id(_MVIEW_IDS, mview_id, "mview"),
-           _knob_id(_REORDERING_IDS, reordering, "reordering"),
-           _knob_id(_MEMORY_IDS, memory, "memory"))
+           reordering_id,
+           _knob_id(_MEMORY_IDS, memory, "memory"),
+           mg_mask)
     core = _make_analyze_ad(_suffix(jnp.dtype(csr_values.dtype)), cfg)
     return core(csr_values, csr_offsets.astype(jnp.int32),
                 csr_columns.astype(jnp.int32))
@@ -834,7 +887,7 @@ def _transpose_solve_general(token, rhs, nsteps):
     t_token = analyze(t_vals, t_offs, t_cols,
                       mtype_id=0, mview_id=0, device_id=token.device_id,
                       reordering=token.reordering_id,
-                      memory=token.memory_id)
+                      memory=token.memory_id, devices=token.devices)
     t_token = factorize(t_token, t_token.values)
     rf = rhs.reshape(rhs.shape[:-2] + (-1,)) if B > 1 else rhs
     return _refined_solve(t_token, rf, nsteps).reshape(rhs.shape)
@@ -1114,6 +1167,11 @@ class CuDSS(lx.AbstractLinearSolver):
     # cuDSS knobs (see ``analyze``): reordering algorithm and factor storage
     reordering: str = "default"
     memory: str = "device"
+    # cuDSS multi-GPU (MG) mode: GPU ordinals to span, None = one GPU
+    # (static: plain ints must not become tracers when the solver crosses jit)
+    devices: tuple[int, ...] | None = eqx.field(
+        static=True, default=None,
+        converter=lambda d: None if d is None else tuple(int(i) for i in d))
 
     # explicit phases ----------------------------------------------------------
 
@@ -1124,7 +1182,8 @@ class CuDSS(lx.AbstractLinearSolver):
             mtype_id = 0
         return analyze(operator.values, operator.offsets, operator.columns,
                        mtype_id=mtype_id, mview_id=0,
-                       reordering=self.reordering, memory=self.memory)
+                       reordering=self.reordering, memory=self.memory,
+                       devices=self.devices)
 
     def factorize(self, token, operator):
         return factorize(token, operator.values)
@@ -1161,7 +1220,7 @@ class CuDSS(lx.AbstractLinearSolver):
         t_token = analyze(t_vals, t_offs, t_cols,
                           mtype_id=0, mview_id=0, device_id=state.device_id,
                           reordering=state.reordering_id,
-                          memory=state.memory_id)
+                          memory=state.memory_id, devices=state.devices)
         return factorize(t_token, t_token.values), options
 
     def conj(self, state, options):
@@ -1172,7 +1231,7 @@ class CuDSS(lx.AbstractLinearSolver):
                         mtype_id=state.mtype_id, mview_id=state.mview_id,
                         device_id=state.device_id,
                         reordering=state.reordering_id,
-                        memory=state.memory_id)
+                        memory=state.memory_id, devices=state.devices)
         return factorize(token, values), options
 
     def assume_full_rank(self):
